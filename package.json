@@ -1,0 +1,14 @@
+{
+  "name": "loudoun-property-scraper",
+  "version": "1.0.0",
+  "description": "Scraper for Loudoun County property records",
+  "main": "scraper.js",
+  "scripts": {
+    "start": "node scraper.js"
+  },
+  "dependencies": {
+    "csv-writer": "^1.6.0",
+    "papaparse": "^5.5.3",
+    "puppeteer": "^21.5.0"
+  }
+}
