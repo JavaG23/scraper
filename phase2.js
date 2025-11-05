@@ -1,6 +1,6 @@
 // Loudoun County Property Re-Processor - Fixes Missing Data
 // Install dependencies: npm install puppeteer csv-writer papaparse
-// Usage: node reprocess_parcels.js input.csv
+// Usage: node phase2.js input.csv
 
 const puppeteer = require('puppeteer');
 const createCsvWriter = require('csv-writer').createObjectCsvWriter;
@@ -84,29 +84,45 @@ class ParcelReprocessor {
         Papa.parse(fileContent, {
           header: true,
           skipEmptyLines: true,
-          dynamicTyping: true,
+          dynamicTyping: false, // Changed to false to keep everything as strings
           complete: (results) => {
             console.log(`Loaded ${results.data.length} records from CSV`);
             
             // Filter for parcels that need reprocessing
-            // (missing mailing address or other key fields)
             const needsReprocessing = results.data.filter(row => {
-              const parcelId = row.ParcelId || row.parcelId;
+              // Try multiple possible column name variations
+              const parcelId = row.ParcelId || row.parcelId || row.Parcelid || row.PARID;
               const mailingAddr = row['Owner mailing address line1'] || 
                                  row.owner_mailing_address_line1 || 
-                                 row.Owner_mailing_address_line1;
+                                 row.Owner_mailing_address_line1 ||
+                                 row['Owner Mailing Address Line1'];
               
               // Include if parcel ID exists and mailing address is missing/empty
-              return parcelId && (!mailingAddr || mailingAddr.trim() === '');
+              const hasMissingData = parcelId && (!mailingAddr || mailingAddr.trim() === '');
+              
+              if (hasMissingData) {
+                console.log(`  Found missing data for parcel: ${parcelId}`);
+              }
+              
+              return hasMissingData;
             });
             
             console.log(`Found ${needsReprocessing.length} parcels needing reprocessing`);
             
             // Extract parcel IDs and preserve original data
-            this.parcelsToProcess = needsReprocessing.map(row => ({
-              parcelId: row.ParcelId || row.parcelId,
-              originalData: row
-            }));
+            this.parcelsToProcess = needsReprocessing.map(row => {
+              const parcelId = row.ParcelId || row.parcelId || row.Parcelid || row.PARID;
+              
+              // Convert to string and ensure it's valid
+              const parcelIdStr = String(parcelId || '').trim();
+              
+              return {
+                parcelId: parcelIdStr,
+                originalData: row
+              };
+            }).filter(item => item.parcelId !== ''); // Remove any with empty parcel IDs
+            
+            console.log(`Prepared ${this.parcelsToProcess.length} parcels for reprocessing`);
             
             resolve(this.parcelsToProcess);
           },
@@ -227,39 +243,62 @@ class ParcelReprocessor {
 
   async getParcelDetails(parcelId) {
     try {
-      console.log(`  Fetching details for: ${parcelId}`);
+      // Ensure parcelId is a string
+      const parcelIdStr = String(parcelId || '').trim();
+      
+      if (!parcelIdStr) {
+        console.log(`    Invalid parcel ID: ${parcelId}`);
+        return {};
+      }
+      
+      console.log(`  Fetching details for: ${parcelIdStr}`);
       
       await this.page.goto(CONFIG.searchUrl, { waitUntil: 'networkidle0' });
       await this.delay(1000);
 
-      await this.page.waitForSelector('#inpParid');
+      // Wait for and clear the input field
+      await this.page.waitForSelector('#inpParid', { visible: true });
       await this.page.click('#inpParid', { clickCount: 3 });
-      await this.page.type('#inpParid', parcelId, { delay: 50 });
+      await this.delay(500);
+      
+      // Type the parcel ID character by character
+      await this.page.type('#inpParid', parcelIdStr, { delay: 100 });
+      
+      // Verify the value was entered
+      const inputValue = await this.page.$eval('#inpParid', el => el.value);
+      console.log(`    Input value: ${inputValue}`);
+      
+      if (inputValue !== parcelIdStr) {
+        console.log(`    Warning: Input value mismatch. Expected: ${parcelIdStr}, Got: ${inputValue}`);
+      }
+      
+      // Click search button
       await this.page.click('#btSearch');
       await this.delay(CONFIG.pageLoadDelay);
 
       const currentUrl = this.page.url();
       if (!currentUrl.includes('Datalet.aspx')) {
+        // We're on search results, click the first result
         const resultLink = await this.page.$('tr.SearchResults a');
         if (resultLink) {
           await resultLink.click();
           await this.delay(CONFIG.pageLoadDelay);
         } else {
-          console.log(`    No result link found for ${parcelId}`);
+          console.log(`    No result link found for ${parcelIdStr}`);
           return {};
         }
       }
 
       const finalUrl = this.page.url();
       if (!finalUrl.includes('Datalet.aspx')) {
-        console.log(`    Failed to reach details page for ${parcelId}`);
+        console.log(`    Failed to reach details page for ${parcelIdStr}`);
         return {};
       }
 
       const details = await this.extractAllDetailsFromPage();
       
       if (!details || Object.keys(details).length === 0) {
-        console.log(`    Warning: No details extracted for ${parcelId}`);
+        console.log(`    Warning: No details extracted for ${parcelIdStr}`);
         return {};
       }
       
@@ -268,6 +307,7 @@ class ParcelReprocessor {
 
     } catch (error) {
       console.error(`  Error getting details for ${parcelId}:`, error.message);
+      console.error(`  Error stack:`, error.stack);
       return {};
     }
   }
@@ -315,7 +355,8 @@ class ParcelReprocessor {
       const primaryAddr = this.normalizeAddressForComparison(
         mergedData.parcel_primary_address || 
         mergedData.propertyAddress || 
-        mergedData.PropertyAddress || ''
+        mergedData.PropertyAddress || 
+        mergedData['Parcel primary address'] || ''
       );
       const addressMatch = (mailingAddr && primaryAddr && mailingAddr === primaryAddr) ? 'SAME' : 'DIFFERENT';
       
@@ -402,8 +443,8 @@ async function main() {
   const inputFile = process.argv[2];
   
   if (!inputFile) {
-    console.error('Usage: node reprocess_parcels.js <input.csv>');
-    console.error('Example: node reprocess_parcels.js loudoun_properties_detailed.csv');
+    console.error('Usage: node phase2.js <input.csv>');
+    console.error('Example: node phase2.js loudoun_properties_detailed.csv');
     process.exit(1);
   }
   
@@ -412,6 +453,12 @@ async function main() {
   try {
     await reprocessor.initialize();
     await reprocessor.loadParcelsFromCSV();
+    
+    if (reprocessor.parcelsToProcess.length === 0) {
+      console.log('\nNo parcels with missing data found. All records appear complete!');
+      await reprocessor.close();
+      return;
+    }
     
     const reprocessedData = await reprocessor.reprocessParcels();
     
@@ -428,6 +475,7 @@ async function main() {
     
   } catch (error) {
     console.error('Error:', error);
+    console.error('Stack:', error.stack);
   } finally {
     await reprocessor.close();
   }
